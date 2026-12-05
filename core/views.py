@@ -124,18 +124,181 @@ def set_language(request):
     return django_set_language(request)
 
 
-def _superuser_required(request):
-    if not (request.user.is_authenticated and request.user.is_active and request.user.is_superuser):
+def _backup_allowed(request):
+    """Owner (COMPANY_OWNER) atau superuser boleh backup/restore company aktif."""
+    user = request.user
+    if not (user.is_authenticated and user.is_active):
         raise PermissionDenied
+    if user.is_superuser or getattr(user, 'role', None) == User.Role.COMPANY_OWNER:
+        return True
+    raise PermissionDenied
+
+
+def _backup_company(request):
+    """Company yang di-backup: company aktif user (scoped)."""
+    company = request.user.allowed_companies(request).first()
+    if company is None:
+        raise PermissionDenied('Tidak ada company aktif yang bisa diakses.')
+    return company
+
+
+def _company_backup_models():
+    """Model company-scoped (punya FK `company`) yang aman di-dump/restore."""
+    from django.apps import apps
+
+    models = []
+    for model in apps.get_models():
+        if model._meta.proxy or model._meta.auto_created:
+            continue
+        if model is Company:
+            continue
+        if 'company' not in {f.name for f in model._meta.get_fields()}:
+            continue
+        try:
+            f = model._meta.get_field('company')
+        except Exception:
+            continue
+        if getattr(getattr(f, 'remote_field', None), 'model', None) is Company:
+            models.append(model)
+    return sorted(models, key=lambda m: (m._meta.app_label, m._meta.model_name))
+
+
+def _serialize_company_backup(company):
+    """Serialize company + semua data company-scoped ke JSON string."""
+    from django.core import serializers
+
+    objects = [company]
+    for model in _company_backup_models():
+        qs = model.objects.filter(company=company).order_by('pk')
+        objects.extend(list(qs))
+    return serializers.serialize('json', objects, indent=2, use_natural_foreign_keys=False,
+                                use_natural_primary_keys=False)
+
+
+def _load_company_backup(company, upload):
+    """Restore backup JSON, tapi hanya untuk company aktif.
+
+    Keamanan/scope:
+    - hanya object dengan field company == company aktif yang diterima
+    - object Company yang diizinkan hanya PK company aktif
+    - object tanpa field company ditolak (kecuali Company aktif itu sendiri)
+    - jika PK sudah ada di DB, PK itu harus milik company aktif
+    Ini mencegah file backup dipakai untuk menimpa data company lain.
+    """
+    import json
+    from django.apps import apps
+    from django.core import serializers
+    from django.db import connection
+
+    raw = upload.read()
+    try:
+        payload = json.loads(raw.decode('utf-8-sig'))
+    except Exception as exc:
+        raise ValueError(f'File JSON tidak valid: {exc}')
+
+    if not isinstance(payload, list):
+        raise ValueError('Format backup tidak valid (harus list objek JSON).')
+
+    allowed_models = {f'{m._meta.app_label}.{m._meta.model_name}': m for m in _company_backup_models()}
+    allowed_models['core.company'] = Company
+
+    filtered = []
+    seen = set()
+    for obj in payload:
+        if not isinstance(obj, dict):
+            raise ValueError('Format backup tidak valid.')
+        model_label = str(obj.get('model', '')).lower()
+        if model_label not in allowed_models:
+            # skip model di luar scope company (mis. user/global) agar aman
+            continue
+        model = allowed_models[model_label]
+        fields = obj.get('fields') or {}
+        pk = obj.get('pk')
+        key = (model_label, str(pk))
+        if key in seen:
+            continue
+        seen.add(key)
+
+        if model_label == 'core.company':
+            if str(pk) != str(company.pk):
+                raise ValueError('Backup ini milik company lain. Restore ditolak.')
+            obj['pk'] = company.pk
+            filtered.append(obj)
+            continue
+
+        obj_company = fields.get('company')
+        if obj_company is None:
+            raise ValueError(f'Objek {model_label} tanpa company tidak diizinkan.')
+        if str(obj_company) != str(company.pk):
+            raise ValueError('Backup berisi data company lain. Restore ditolak.')
+        # cegah overwrite PK milik company lain
+        if pk is not None:
+            existing = model.objects.filter(pk=pk).only('pk', 'company_id').first()
+            if existing is not None and getattr(existing, 'company_id', None) != company.pk:
+                raise ValueError(
+                    f'Restore ditolak: objek {model_label}#{pk} milik company lain.')
+        fields['company'] = company.pk
+        obj['fields'] = fields
+        filtered.append(obj)
+
+    if not filtered:
+        raise ValueError('Tidak ada data company yang bisa direstore dari file ini.')
+
+    # replace data company: hapus data company-scoped lama lalu load backup
+    with transaction.atomic():
+        models = _company_backup_models()
+        for model in reversed(models):
+            model.objects.filter(company=company).delete()
+
+        company_obj = None
+        other = []
+        for obj in filtered:
+            if str(obj.get('model', '')).lower() == 'core.company':
+                company_obj = obj
+            else:
+                other.append(obj)
+
+        if company_obj:
+            for k, v in (company_obj.get('fields') or {}).items():
+                if k in {'group'}:
+                    # jangan pindahkan group lewat restore file biasa
+                    continue
+                if hasattr(company, k):
+                    setattr(company, k, v)
+            company.save()
+
+        # Deserialize/save. Disable constraint checks when supported (sqlite/postgres)
+        # so FK order inside the fixture doesn't break restore.
+        def _save_all():
+            for deserialized in serializers.deserialize('json', json.dumps(other)):
+                obj = deserialized.object
+                if hasattr(obj, 'company_id') and obj.company_id != company.pk:
+                    raise ValueError('Restore dibatalkan: terdeteksi data di luar company aktif.')
+                deserialized.save()
+
+        if getattr(connection.features, 'can_defer_constraint_checks', False):
+            connection.constraint_checks_disabled()
+            try:
+                _save_all()
+                # run checks at end
+                connection.check_constraints()
+            finally:
+                connection.constraint_checks_enabled()
+        else:
+            # fallback (e.g. sqlite default behavior varies); try plain save
+            _save_all()
+
+    return len(filtered)
 
 
 def database_backup(request):
-    """Halaman backup & restore, khusus superuser.
+    """Halaman backup & restore data per company aktif.
 
-    Download pakai dumpdata (tanpa contenttypes/Permission, dibuat ulang oleh
-    migrate). Restore pakai loaddata dari file JSON hasil download.
+    Berlaku untuk superuser dan role COMPANY_OWNER. Data yang diproses
+    dibatasi ke company aktif (company isolation).
     """
-    _superuser_required(request)
+    _backup_allowed(request)
+    company = _backup_company(request)
     if request.method == 'POST':
         upload = request.FILES.get('backup_file')
         if not upload or not upload.name.endswith('.json'):
@@ -144,30 +307,23 @@ def database_backup(request):
         if upload.size > settings.DATA_UPLOAD_MAX_MEMORY_SIZE:
             messages.error(request, 'File terlalu besar (maks 20 MB).')
             return redirect(reverse('core_database_backup'))
-        with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as tmp:
-            for chunk in upload.chunks():
-                tmp.write(chunk)
-            tmp_path = tmp.name
         try:
-            call_command('loaddata', tmp_path, verbosity=0)
+            count = _load_company_backup(company, upload)
         except Exception as exc:
             messages.error(request, f'Restore gagal: {exc}')
         else:
-            messages.success(request, 'Restore berhasil.')
-        finally:
-            os.unlink(tmp_path)
+            messages.success(request, f'Restore berhasil untuk {company.company_code}. ({count} objek diproses)')
         return redirect(reverse('core_database_backup'))
-    return render(request, 'core/database_backup.html')
+    return render(request, 'core/database_backup.html', {'backup_company': company})
 
 
 def database_download(request):
-    """Download JSON dumpdata, khusus superuser."""
-    _superuser_required(request)
-    buf = io.StringIO()
-    call_command('dumpdata', '--natural-foreign', '--natural-primary',
-                 '-e', 'contenttypes', '-e', 'auth.Permission',
-                 '--indent', '2', stdout=buf)
+    """Download backup JSON untuk company aktif (owner/superuser)."""
+    _backup_allowed(request)
+    company = _backup_company(request)
+    payload = _serialize_company_backup(company)
     stamp = timezone.localtime().strftime('%Y%m%d-%H%M%S')
-    response = HttpResponse(buf.getvalue(), content_type='application/json')
-    response['Content-Disposition'] = f'attachment; filename="backup-{stamp}.json"'
+    response = HttpResponse(payload, content_type='application/json; charset=utf-8')
+    response['Content-Disposition'] = (
+        f'attachment; filename="backup-{company.company_code}-{stamp}.json"')
     return response

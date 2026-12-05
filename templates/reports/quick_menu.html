@@ -219,10 +219,10 @@
         <span class="nav-label">{% translate 'User' %}</span>
       </a>
     {% endif %}
-    {% if user.is_superuser %}
+    {% if user.is_superuser or user.role == 'COMPANY_OWNER' %}
       {% url 'core_database_backup' as u %}
       <a class="app-card app-core{% if request.path == u %} app-card-active{% endif %}" href="{{ u }}"
-         data-search="backup restore database cadangan pulihkan">
+         data-search="backup restore database cadangan pulihkan company">
         <span class="nav-icon nav-icon-sm"><svg><use href="{{ app_icons_url }}#icon-core" /></svg></span>
         <span class="nav-label">{% translate 'Backup & Restore' %}</span>
       </a>
