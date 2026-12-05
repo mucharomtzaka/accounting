@@ -439,10 +439,21 @@ def journal_by_category_report(request):
     if category not in valid:
         category = ''
     groups = engine.journal_by_category(companies, start, end, category) if companies.exists() else []
+    chart_rows = [
+        {
+            'label': g['label'],
+            'debit': g['total_debit'],
+            'credit': g['total_credit'],
+            'count': len(g['rows']),
+        }
+        for g in groups
+    ]
+    chart_max = max([r['debit'] for r in chart_rows] + [r['credit'] for r in chart_rows] + [Decimal('1')])
     return render(request, 'reports/journal_by_category.html', {
         'all_companies': all_companies, 'companies': companies,
         'groups': groups, 'start': start, 'end': end,
         'category': category, 'categories': JournalCategory.choices,
+        'chart_rows': chart_rows, 'chart_max': chart_max,
     })
 
 

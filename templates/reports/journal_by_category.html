@@ -21,6 +21,56 @@
     <button type="submit" class="btn-apply">Tampilkan</button>
 </form>
 
+{% if chart_rows %}
+<div class="grid gap-4 md:grid-cols-2 mb-6">
+    <div class="kpi-card">
+        <div class="mb-3 flex items-center justify-between">
+            <h2 class="text-sm font-semibold uppercase tracking-wide text-slate-600">Total per Kategori</h2>
+            <div class="chart-legend">
+                <span><span class="dot dot-revenue"></span>Debit</span>
+                <span><span class="dot dot-expense"></span>Credit</span>
+            </div>
+        </div>
+        <div class="chart">
+            {% for row in chart_rows %}
+            <div class="chart-col" title="{{ row.label }}: Debit {{ row.debit|money }} / Credit {{ row.credit|money }}">
+                <div class="flex h-full flex-row items-end gap-0.5">
+                    <div class="chart-bar chart-bar-revenue" style="height:{% widthratio row.debit chart_max 100 %}%"></div>
+                    <div class="chart-bar chart-bar-expense" style="height:{% widthratio row.credit chart_max 100 %}%"></div>
+                </div>
+                <div class="chart-label">{{ row.label }}</div>
+            </div>
+            {% endfor %}
+        </div>
+        <div class="mt-3 text-xs text-slate-500">Periode {{ start }} s/d {{ end }}. Nilai adalah total baris jurnal (debit/credit) pada jurnal posted.</div>
+    </div>
+
+    <div class="kpi-card">
+        <h2 class="mb-3 text-sm font-semibold uppercase tracking-wide text-slate-600">Ringkasan Kategori</h2>
+        <table class="report-table">
+            <thead>
+                <tr>
+                    <th>Kategori</th>
+                    <th class="num">Jurnal</th>
+                    <th class="num">Debit</th>
+                    <th class="num">Credit</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for row in chart_rows %}
+                <tr>
+                    <td>{{ row.label }}</td>
+                    <td class="num">{{ row.count }}</td>
+                    <td class="num">{{ row.debit|money }}</td>
+                    <td class="num">{{ row.credit|money }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
 {% for group in groups %}
 <div class="kpi-card overflow-x-auto">
     <h2 class="mb-3 text-sm font-semibold">
